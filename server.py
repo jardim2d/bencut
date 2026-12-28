@@ -744,6 +744,11 @@ def op_join(p):
     return start_job("join", cmd, total, out, cleanup=lst)
 
 
+# H.264 em MP4: yuv420p exige largura/altura pares (gravações/webm podem ser
+# ímpares) e é o único formato que players comuns tocam
+EVEN_420 = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+
+
 def op_convert(p):
     src = safe_path(p["input"])
     ext = p.get("format", "mp4")
@@ -760,6 +765,7 @@ def op_convert(p):
                 "-c:a", "libopus", "-b:a", "128k"]
     else:
         cq = {"alta": "19", "media": "23", "baixa": "28"}[quality]
+        cmd += ["-vf", EVEN_420]
         if NVENC and p.get("gpu", True):
             # -forced-idr: sem ela o NVENC ignora o -force_key_frames abaixo
             cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", cq,
@@ -944,7 +950,10 @@ def op_render_convert(p):
     texts = p.get("texts") or []
     vf = []
     if texts and info["video"]:
-        vf = ["-vf", drawtext_filters(texts, info["video"]["height"], d, tmp_files)]
+        vf = [drawtext_filters(texts, info["video"]["height"], d, tmp_files)]
+    if fmt != "webm" and info["video"]:
+        vf.insert(0, EVEN_420)
+    vf = ["-vf", ",".join(vf)] if vf else []
     cmd = [FFMPEG, "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
            "-f", "concat", "-safe", "0", "-i", lst] + vf + enc + \
         ["-force_key_frames", "expr:gte(t,n_forced*2)", out]
@@ -1199,7 +1208,7 @@ def op_overlay_images(p):
             f"{prev}{prev_img}overlay={x_expr}:{y_expr}:"
             f"enable='between(t,{at:.3f},{at + d:.3f})'[v{k}]")
         prev = f"[v{k}]"
-    filters.append(f"{prev}format=yuv420p[vout]")
+    filters.append(f"{prev}{EVEN_420}[vout]")
     graph = ";".join(filters)
 
     if fmt == "webm":
@@ -1313,7 +1322,7 @@ def op_overlay_vclips(p):
         filters.append(f"{prev}{cur}overlay={ox:.2f}:{oy:.2f}:eof_action=pass[vo{k}]")
         prev = f"[vo{k}]"
 
-    filters.append(f"{prev}format=yuv420p[vout]")
+    filters.append(f"{prev}{EVEN_420}[vout]")
     graph = ";".join(filters)
 
     if fmt == "webm":
