@@ -744,6 +744,11 @@ def op_join(p):
     return start_job("join", cmd, total, out, cleanup=lst)
 
 
+# H.264 em MP4: yuv420p exige largura/altura pares (gravações/webm podem ser
+# ímpares) e é o único formato que players comuns tocam
+EVEN_420 = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+
+
 def op_convert(p):
     src = safe_path(p["input"])
     ext = p.get("format", "mp4")
@@ -760,6 +765,7 @@ def op_convert(p):
                 "-c:a", "libopus", "-b:a", "128k"]
     else:
         cq = {"alta": "19", "media": "23", "baixa": "28"}[quality]
+        cmd += ["-vf", EVEN_420]
         if NVENC and p.get("gpu", True):
             # -forced-idr: sem ela o NVENC ignora o -force_key_frames abaixo
             cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", cq,
@@ -904,51 +910,24 @@ def op_render(p):
 
 
 def op_render_convert(p):
-    """Exporta os segmentos e recodifica para um novo formato. Segmentos com
-    speed != 1 passam antes por encode_speed (todo o resto já é recodificado
-    aqui mesmo, então não precisa casar codec nem alinhar keyframe)."""
+    """Exporta os segmentos de UM arquivo recodificando. Usa o mesmo caminho do
+    multi-arquivo (-ss/-to por trecho), que corta no ponto exato: o concat
+    demuxer com inpoint incluía tudo desde o keyframe anterior a cada corte."""
     src = safe_path(p["input"])
-    parts = [parse_part(x) for x in p["parts"]]
-    fmt = p.get("format", "mp4")
-    if not parts:
+    if not p["parts"]:
         raise ValueError("nenhum segmento restante para exportar")
-    info = probe(src)
+    fmt = p.get("format", "mp4")
     d, name = os.path.dirname(src), os.path.splitext(os.path.basename(src))
-    out = safe_path(p["output"]) if p.get("output") else unique_output(d, name[0], "editado", "." + fmt)
-    esc = src.replace("'", "'\\''")
-    tmp_files = []
-    lst = out + ".txt"
-    with open(lst, "w") as f:
-        for s, e, sp, gap, vol, op, fi, fo in parts:
-            if gap > 0.001:
-                blk = encode_black(gap, info, src, d, tmp_files, NVENC)
-                f.write(f"file '{blk.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n")
-            if part_needs_encode(sp, vol, op, fi, fo):
-                seg = encode_speed(src, s, e, sp, info, d, tmp_files, NVENC,
-                                   vol=vol, op=op, fadein=fi, fadeout=fo)
-                f.write(f"file '{seg.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n")
-            else:
-                f.write(f"file '{esc}'\n")
-                if s > 0.01:
-                    f.write(f"inpoint {s}\n")
-                f.write(f"outpoint {e}\n")
-    tmp_files.append(lst)
-    total = sum((e - s) / sp + gap for s, e, sp, gap, *_ in parts)
-    if fmt == "webm":
-        enc = ["-c:v", "libvpx-vp9", "-crf", "31", "-b:v", "0",
-               "-row-mt", "1", "-cpu-used", "2", "-c:a", "libopus", "-b:a", "128k"]
-    else:
-        enc = ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
-               "-c:a", "aac", "-b:a", "160k"]
-    # textos gravados sobre o vídeo final (tempos já na linha do tempo da saída)
-    texts = p.get("texts") or []
-    vf = []
-    if texts and info["video"]:
-        vf = ["-vf", drawtext_filters(texts, info["video"]["height"], d, tmp_files)]
-    cmd = [FFMPEG, "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
-           "-f", "concat", "-safe", "0", "-i", lst] + vf + enc + \
-        ["-force_key_frames", "expr:gte(t,n_forced*2)", out]
-    return start_job("render_convert", cmd, total, out, cleanup=tmp_files)
+    out = p.get("output") or unique_output(d, name[0], "editado", "." + fmt)
+    # mantém o fps do original (gravações VFR podem informar valores absurdos)
+    try:
+        num, den = probe(src)["video"]["fps"].split("/")
+        fps = float(num) / float(den)
+    except (TypeError, KeyError, AttributeError, ValueError, ZeroDivisionError):
+        fps = 30
+    return op_render_multi({**p, "format": fmt, "output": out,
+                            "fps": fps if 10 <= fps <= 120 else 30,
+                            "parts": [[src, *x] for x in p["parts"]]})
 
 
 def op_render_multi(p):
@@ -981,7 +960,7 @@ def op_render_multi(p):
         W, H = 1920, 1080
     W -= W % 2   # dimensões pares: yuv420p exige, e evita o scale arredondar 1px
     H -= H % 2   # para cima e estourar o pad ("padded dims smaller than input")
-    FPS, SR = 30, 48000
+    FPS, SR = p.get("fps") or 30, 48000
 
     inputs, vfilters, afilters, labels = [], [], [], []
     idx = 0
@@ -1199,7 +1178,13 @@ def op_overlay_images(p):
             f"{prev}{prev_img}overlay={x_expr}:{y_expr}:"
             f"enable='between(t,{at:.3f},{at + d:.3f})'[v{k}]")
         prev = f"[v{k}]"
-    filters.append(f"{prev}format=yuv420p[vout]")
+    # textos entram na última passada visual, por cima das sobreposições
+    tmp_files = []
+    texts = p.get("texts") or []
+    if texts:
+        filters.append(f"{prev}{drawtext_filters(texts, H, os.path.dirname(out), tmp_files)}[vtxt]")
+        prev = "[vtxt]"
+    filters.append(f"{prev}{EVEN_420}[vout]")
     graph = ";".join(filters)
 
     if fmt == "webm":
@@ -1212,7 +1197,8 @@ def op_overlay_images(p):
     amap = ["-map", "0:a", "-c:a", "copy"] if has_audio else ["-an"]
     tail = ["-movflags", "+faststart"] if fmt == "mp4" else []
     cmd += ["-filter_complex", graph, "-map", "[vout]"] + amap + venc + tail + [out]
-    return start_job("overlay_images", cmd, dur, out, cleanup=[base] if base else None)
+    return start_job("overlay_images", cmd, dur, out,
+                     cleanup=tmp_files + ([base] if base else []))
 
 
 def op_overlay_vclips(p):
@@ -1313,7 +1299,13 @@ def op_overlay_vclips(p):
         filters.append(f"{prev}{cur}overlay={ox:.2f}:{oy:.2f}:eof_action=pass[vo{k}]")
         prev = f"[vo{k}]"
 
-    filters.append(f"{prev}format=yuv420p[vout]")
+    # textos entram na última passada visual, por cima das sobreposições
+    tmp_files = []
+    texts = p.get("texts") or []
+    if texts:
+        filters.append(f"{prev}{drawtext_filters(texts, H, os.path.dirname(out), tmp_files)}[vtxt]")
+        prev = "[vtxt]"
+    filters.append(f"{prev}{EVEN_420}[vout]")
     graph = ";".join(filters)
 
     if fmt == "webm":
@@ -1326,7 +1318,8 @@ def op_overlay_vclips(p):
     amap = ["-map", "0:a", "-c:a", "copy"] if has_audio else ["-an"]
     tail = ["-movflags", "+faststart"] if fmt == "mp4" else []
     cmd += ["-filter_complex", graph, "-map", "[vout]"] + amap + venc + tail + [out]
-    return start_job("overlay_vclips", cmd, dur, out, cleanup=[base] if base else None)
+    return start_job("overlay_vclips", cmd, dur, out,
+                     cleanup=tmp_files + ([base] if base else []))
 
 
 OPS = {"cut": op_cut, "join": op_join, "convert": op_convert,
