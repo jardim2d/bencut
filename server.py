@@ -910,54 +910,24 @@ def op_render(p):
 
 
 def op_render_convert(p):
-    """Exporta os segmentos e recodifica para um novo formato. Segmentos com
-    speed != 1 passam antes por encode_speed (todo o resto já é recodificado
-    aqui mesmo, então não precisa casar codec nem alinhar keyframe)."""
+    """Exporta os segmentos de UM arquivo recodificando. Usa o mesmo caminho do
+    multi-arquivo (-ss/-to por trecho), que corta no ponto exato: o concat
+    demuxer com inpoint incluía tudo desde o keyframe anterior a cada corte."""
     src = safe_path(p["input"])
-    parts = [parse_part(x) for x in p["parts"]]
-    fmt = p.get("format", "mp4")
-    if not parts:
+    if not p["parts"]:
         raise ValueError("nenhum segmento restante para exportar")
-    info = probe(src)
+    fmt = p.get("format", "mp4")
     d, name = os.path.dirname(src), os.path.splitext(os.path.basename(src))
-    out = safe_path(p["output"]) if p.get("output") else unique_output(d, name[0], "editado", "." + fmt)
-    esc = src.replace("'", "'\\''")
-    tmp_files = []
-    lst = out + ".txt"
-    with open(lst, "w") as f:
-        for s, e, sp, gap, vol, op, fi, fo in parts:
-            if gap > 0.001:
-                blk = encode_black(gap, info, src, d, tmp_files, NVENC)
-                f.write(f"file '{blk.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n")
-            if part_needs_encode(sp, vol, op, fi, fo):
-                seg = encode_speed(src, s, e, sp, info, d, tmp_files, NVENC,
-                                   vol=vol, op=op, fadein=fi, fadeout=fo)
-                f.write(f"file '{seg.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n")
-            else:
-                f.write(f"file '{esc}'\n")
-                if s > 0.01:
-                    f.write(f"inpoint {s}\n")
-                f.write(f"outpoint {e}\n")
-    tmp_files.append(lst)
-    total = sum((e - s) / sp + gap for s, e, sp, gap, *_ in parts)
-    if fmt == "webm":
-        enc = ["-c:v", "libvpx-vp9", "-crf", "31", "-b:v", "0",
-               "-row-mt", "1", "-cpu-used", "2", "-c:a", "libopus", "-b:a", "128k"]
-    else:
-        enc = ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
-               "-c:a", "aac", "-b:a", "160k"]
-    # textos gravados sobre o vídeo final (tempos já na linha do tempo da saída)
-    texts = p.get("texts") or []
-    vf = []
-    if texts and info["video"]:
-        vf = [drawtext_filters(texts, info["video"]["height"], d, tmp_files)]
-    if fmt != "webm" and info["video"]:
-        vf.insert(0, EVEN_420)
-    vf = ["-vf", ",".join(vf)] if vf else []
-    cmd = [FFMPEG, "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
-           "-f", "concat", "-safe", "0", "-i", lst] + vf + enc + \
-        ["-force_key_frames", "expr:gte(t,n_forced*2)", out]
-    return start_job("render_convert", cmd, total, out, cleanup=tmp_files)
+    out = p.get("output") or unique_output(d, name[0], "editado", "." + fmt)
+    # mantém o fps do original (gravações VFR podem informar valores absurdos)
+    try:
+        num, den = probe(src)["video"]["fps"].split("/")
+        fps = float(num) / float(den)
+    except (TypeError, KeyError, AttributeError, ValueError, ZeroDivisionError):
+        fps = 30
+    return op_render_multi({**p, "format": fmt, "output": out,
+                            "fps": fps if 10 <= fps <= 120 else 30,
+                            "parts": [[src, *x] for x in p["parts"]]})
 
 
 def op_render_multi(p):
@@ -990,7 +960,7 @@ def op_render_multi(p):
         W, H = 1920, 1080
     W -= W % 2   # dimensões pares: yuv420p exige, e evita o scale arredondar 1px
     H -= H % 2   # para cima e estourar o pad ("padded dims smaller than input")
-    FPS, SR = 30, 48000
+    FPS, SR = p.get("fps") or 30, 48000
 
     inputs, vfilters, afilters, labels = [], [], [], []
     idx = 0
