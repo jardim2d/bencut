@@ -3530,17 +3530,18 @@ $("btn-export-go").onclick = async () => {
         encodeURIComponent(refSrc) + "&suffix=editado&ext=mp4");
       if (picked.cancelled) return;
       setExportOptsVisible(false);
+      const texts = state.texts;
       if (images.length && audios.length) {
         // 2 passagens: base preta + imagens num temporário, depois mixa o áudio
         const tmp = picked.path.replace(/(\.[^.]+)$/, "") + ".basetmp.mp4";
         const j1 = await submitJob({ op: "overlay_images", output: tmp, format: "mp4",
-                                     base_duration: timelineDur(), images });
+                                     base_duration: timelineDur(), images, texts });
         await pollJob(j1);
         submitJob({ op: "mix_audio", input: tmp, output: picked.path, format: "mp4",
                     tracks: audios });
       } else if (images.length) {
         submitJob({ op: "overlay_images", output: picked.path, format: "mp4",
-                    base_duration: timelineDur(), images });
+                    base_duration: timelineDur(), images, texts });
       } else {
         submitJob({ op: "mix_audio", output: picked.path, format: "mp4",
                     base_duration: timelineDur(), tracks: audios });
@@ -3587,7 +3588,6 @@ $("btn-export-go").onclick = async () => {
         };
         if (conv) body.format = burnFormat;
       }
-      if (burnTexts) body.texts = state.texts;
     }
 
     const outFmt = (body?.format) || ext;
@@ -3604,6 +3604,12 @@ $("btn-export-go").onclick = async () => {
       passes.push({ op: "overlay_images", format: outFmt, images });
     if (audios.length)
       passes.push({ op: "mix_audio", format: outFmt, tracks: audios });
+    // textos vão na última passada visual, para não ficarem sob imagens/vclips
+    // (e para saírem mesmo sem segmentos na faixa principal)
+    if (burnTexts) {
+      const visual = passes.filter(p => p.op !== "mix_audio").pop() || body;
+      if (visual) visual.texts = state.texts;
+    }
     // sem segmentos principais: primeiro passo cria base preta com os vclips
     if (!body && passes.length)
       body = { ...passes.shift(), base_duration: timelineDur() };

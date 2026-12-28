@@ -1208,6 +1208,12 @@ def op_overlay_images(p):
             f"{prev}{prev_img}overlay={x_expr}:{y_expr}:"
             f"enable='between(t,{at:.3f},{at + d:.3f})'[v{k}]")
         prev = f"[v{k}]"
+    # textos entram na última passada visual, por cima das sobreposições
+    tmp_files = []
+    texts = p.get("texts") or []
+    if texts:
+        filters.append(f"{prev}{drawtext_filters(texts, H, os.path.dirname(out), tmp_files)}[vtxt]")
+        prev = "[vtxt]"
     filters.append(f"{prev}{EVEN_420}[vout]")
     graph = ";".join(filters)
 
@@ -1221,7 +1227,8 @@ def op_overlay_images(p):
     amap = ["-map", "0:a", "-c:a", "copy"] if has_audio else ["-an"]
     tail = ["-movflags", "+faststart"] if fmt == "mp4" else []
     cmd += ["-filter_complex", graph, "-map", "[vout]"] + amap + venc + tail + [out]
-    return start_job("overlay_images", cmd, dur, out, cleanup=[base] if base else None)
+    return start_job("overlay_images", cmd, dur, out,
+                     cleanup=tmp_files + ([base] if base else []))
 
 
 def op_overlay_vclips(p):
@@ -1322,6 +1329,12 @@ def op_overlay_vclips(p):
         filters.append(f"{prev}{cur}overlay={ox:.2f}:{oy:.2f}:eof_action=pass[vo{k}]")
         prev = f"[vo{k}]"
 
+    # textos entram na última passada visual, por cima das sobreposições
+    tmp_files = []
+    texts = p.get("texts") or []
+    if texts:
+        filters.append(f"{prev}{drawtext_filters(texts, H, os.path.dirname(out), tmp_files)}[vtxt]")
+        prev = "[vtxt]"
     filters.append(f"{prev}{EVEN_420}[vout]")
     graph = ";".join(filters)
 
@@ -1335,7 +1348,8 @@ def op_overlay_vclips(p):
     amap = ["-map", "0:a", "-c:a", "copy"] if has_audio else ["-an"]
     tail = ["-movflags", "+faststart"] if fmt == "mp4" else []
     cmd += ["-filter_complex", graph, "-map", "[vout]"] + amap + venc + tail + [out]
-    return start_job("overlay_vclips", cmd, dur, out, cleanup=[base] if base else None)
+    return start_job("overlay_vclips", cmd, dur, out,
+                     cleanup=tmp_files + ([base] if base else []))
 
 
 OPS = {"cut": op_cut, "join": op_join, "convert": op_convert,
