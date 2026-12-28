@@ -1055,15 +1055,29 @@ function syncScrubFx() {
   applyOpacity(i >= 0 ? (state.segments[i].opacity ?? 1) : 1);
 }
 
+// encaixa o overlay na área do QUADRO do vídeo (sem as barras pretas), que é o
+// espaço de coordenadas do export; sem vídeo, o export usa base 1920x1080
+function fitOverlay(ov) {
+  const pw = $("player-wrap");
+  const vW = player.videoWidth || 1920, vH = player.videoHeight || 1080;
+  const r = Math.min(pw.clientWidth / vW, pw.clientHeight / vH);
+  const w = vW * r, h = vH * r;
+  Object.assign(ov.style, {
+    left: (pw.clientWidth - w) / 2 + "px", top: (pw.clientHeight - h) / 2 + "px",
+    width: w + "px", height: h + "px",
+  });
+}
+
 // mostra os textos ativos no tempo visível vt sobre o player, espelhando o
 // export: mesma âncora (h/12), mesma escala de fonte (altura/14) e fundo.
 // Além dos 3 presets (topo/centro/base), o texto pode ser arrastado p/
 // qualquer ponto (t.x/t.y, % do player) — quando presentes, sobrepõem `pos`.
 function updateTextOverlay(vt) {
   const ov = $("text-overlay");
+  fitOverlay(ov);
   const active = vt == null ? [] : state.texts.filter(t => vt >= t.start && vt <= t.end);
   if (!active.length) { if (ov.firstChild) ov.textContent = ""; return; }
-  const fs = Math.max(10, $("player-wrap").clientHeight / 14);
+  const fs = ov.clientHeight / 14;
   // reconstrução simples: são pouquíssimos nós e só quando há texto ativo
   ov.textContent = "";
   for (const t of active) {
@@ -1091,7 +1105,7 @@ $("text-overlay").addEventListener("pointerdown", (e) => {
   const el = e.target.closest(".tx");
   if (!el) return;
   const idx = parseInt(el.dataset.idx, 10);
-  const wrap = $("player-wrap").getBoundingClientRect();
+  const wrap = $("text-overlay").getBoundingClientRect();
   const r = el.getBoundingClientRect();
   textDrag = {
     idx,
@@ -1107,7 +1121,7 @@ $("text-overlay").addEventListener("pointerdown", (e) => {
 });
 $("text-overlay").addEventListener("pointermove", (e) => {
   if (!textDrag) return;
-  const wrap = $("player-wrap").getBoundingClientRect();
+  const wrap = $("text-overlay").getBoundingClientRect();
   const dxPct = ((e.clientX - textDrag.startX) / wrap.width) * 100;
   const dyPct = ((e.clientY - textDrag.startY) / wrap.height) * 100;
   if (!textDrag.hist && (Math.abs(dxPct) > 0.3 || Math.abs(dyPct) > 0.3)) {
@@ -1266,7 +1280,8 @@ function imageIdxAtVisible(vt, lane) {
 // Cada imagem vive num .img-wrap > .img-inner com transform CSS (mover/girar/escalar).
 function syncImageOverlay(vt) {
   const ov = $("image-overlay");
-  // dimensões do overlay para limitar o tamanho natural da imagem
+  fitOverlay(ov);
+  // dimensões do quadro: a imagem é ajustada a ele, como no export
   const ovW = ov.clientWidth, ovH = ov.clientHeight;
   ov.style.setProperty("--ov-w", ovW + "px");
   ov.style.setProperty("--ov-h", ovH + "px");
@@ -1306,9 +1321,15 @@ function syncImageOverlay(vt) {
     const img = wrap.querySelector("img");
 
     wrap.style.zIndex = String((c.track || 0) + 1);  // faixas superiores ficam à frente
-    // limitar tamanho natural ao frame (CSS var atualizado acima)
-    img.style.maxWidth = ovW + "px";
-    img.style.maxHeight = ovH + "px";
+    // ajusta ao quadro mantendo a proporção (amplia imagens pequenas, como o export)
+    const fitImg = () => {
+      if (!img.naturalWidth) return;
+      const f = Math.min(ov.clientWidth / img.naturalWidth, ov.clientHeight / img.naturalHeight);
+      img.style.width = img.naturalWidth * f + "px";
+      img.style.height = img.naturalHeight * f + "px";
+    };
+    img.onload = fitImg;
+    fitImg();
     img.style.opacity = String(c.opacity ?? 1);
 
     // handles: só para a imagem selecionada
@@ -2798,6 +2819,10 @@ canvas.addEventListener("wheel", (e) => {
 canvas.addEventListener("dblclick", () => { tlZoom = 1; tlView = 0; drawTimeline(); });
 
 new ResizeObserver(drawTimeline).observe(canvas);
+// o quadro do vídeo muda de tamanho com o player: realinha textos e imagens
+function refreshOverlays() { const vt = currentVis(); updateTextOverlay(vt); syncImageOverlay(vt); }
+new ResizeObserver(refreshOverlays).observe($("player-wrap"));
+onPlayerEvent("loadedmetadata", refreshOverlays);
 
 // arrastar um arquivo da lista para a faixa da timeline abre-o para edição
 const dropZone = $("bottom");
